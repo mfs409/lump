@@ -10,6 +10,7 @@
  *   The endpoint edits the deck's Markdown file; slidev's file watcher then reloads the slides.
  */
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { load } from '@slidev/parser/fs';
@@ -23,6 +24,17 @@ const LUMP_ROOT = path.dirname(HERE);
 
 /** lump's copy of manim-web, found from here (a deck's folder has none) */
 const MANIM_WEB = fileURLToPath(import.meta.resolve('manim-web'));
+
+/**
+ * CommonJS packages that slidev's client imports on ordinary slides (`lz-string` by every Mermaid diagram), which
+ * vite must convert ("pre-bundle") before a browser can load them. Slidev asks for them as
+ * `@slidev/cli > @slidev/client > lz-string`, a name vite can only follow from a folder where slidev is installed,
+ * which a deck's folder is not. Unconverted, the slide fails to load ("An error occurred on this slide"). So, as slidev
+ * itself does when installed globally, point each name at the copy slidev's client uses, and pre-bundle it by name.
+ */
+const SLIDEV_CLIENT_DEPS = ['lz-string', 'file-saver', 'yaml'];
+const fromSlidevClient = createRequire(path.join(LUMP_ROOT, 'node_modules', '@slidev', 'client', 'package.json'));
+const CLIENT_DEP_ALIASES = Object.fromEntries(SLIDEV_CLIENT_DEPS.map((dep) => [dep, fromSlidevClient.resolve(dep)]));
 
 /** Whether an import names a package (not a path, or one of vite's own `/@id/`, `\0` or `node:` ids) */
 const isBare = (id: string) => !/^([./\0]|[a-z]+:|\/@)/i.test(id) && !path.isAbsolute(id);
@@ -66,11 +78,11 @@ function insertSlide(deck: string, no: number, kind: 'duplicate' | 'blank') {
 
 export default {
   resolve: {
-    alias: { 'lump-manim': path.join(HERE, 'manim'), 'manim-web': MANIM_WEB },
+    alias: { 'lump-manim': path.join(HERE, 'manim'), 'manim-web': MANIM_WEB, ...CLIENT_DEP_ALIASES },
   },
   // Prepare manim-web at start-up. Found late (on the first slide that shows an animation), vite would prepare it
   // then and reload the page, and until the page is reloaded again it can end up with two copies of vue.
-  optimizeDeps: { include: ['manim-web'] },
+  optimizeDeps: { include: ['manim-web', ...SLIDEV_CLIENT_DEPS] },
   plugins: [
     {
       name: 'lump:resolve-from-lump',

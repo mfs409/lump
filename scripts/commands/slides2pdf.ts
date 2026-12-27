@@ -67,6 +67,49 @@ async function waitForServer(url: string, maxTries: number, stillRunning: () => 
   return false;
 }
 
+/** What slidev shows in place of a slide that failed to compile or load, or that never finished loading */
+const BROKEN_SLIDE = /An error occurred on this slide|Loading slide\.\.\./;
+
+/**
+ * Find the slides on slidev's printable page that show an error, or are still loading. Slides that are still loading
+ * get up to 20 seconds to finish (each slide is a module that loads on its own).
+ *
+ * @param page The `/export?print` page.
+ *
+ * @returns The numbers (from 1) of the broken slides.
+ */
+async function findBrokenSlides(page: import('playwright-chromium').Page): Promise<number[]> {
+  const check = () =>
+    page.evaluate((pattern) => {
+      const re = new RegExp(pattern);
+      return [...document.querySelectorAll<HTMLElement>('.print-slide-container')]
+        .map((s, i) => (re.test(s.innerText) ? i + 1 : 0))
+        .filter(Boolean);
+    }, BROKEN_SLIDE.source);
+  for (let tries = 0; tries < 20; tries++) {
+    const broken = await check();
+    if (!broken.length) return [];
+    await page.waitForTimeout(1000);
+  }
+  return check();
+}
+
+/** Lines of the dev server's output that report an error (vite's compile errors name the slide's file and line) */
+function serverErrors(output: string): string[] {
+  return output
+    .replace(/\x1b\[[0-9;]*m/g, '')
+    .split('\n')
+    .filter((l) => /error|File: /i.test(l) && !/^\s+at /.test(l))
+    .map((l) => l.trim());
+}
+
+/** "slide 4" / "slides 4, 9 and 12" / "slides 1–50" */
+function describeSlides(nos: number[]): string {
+  if (nos.length === 1) return `slide ${nos[0]}`;
+  if (nos.length > 6 && nos[nos.length - 1] - nos[0] === nos.length - 1) return `slides ${nos[0]}–${nos[nos.length - 1]}`;
+  return `slides ${nos.slice(0, -1).join(', ')} and ${nos[nos.length - 1]}`;
+}
+
 /** The `slides2pdf` command for exporting a deck as PDF */
 export const slides2pdf: Command = {
   name: 'slides2pdf',
@@ -95,7 +138,12 @@ export const slides2pdf: Command = {
     const theme = themeArgs(deckPath); // (first, so a missing theme is reported before anything starts)
     const port = await freePort();
     console.log(`Starting dev server for ${deckName} on port ${port} ...`);
-    const server = spawn(SLIDEV_BIN, [deckPath, '--port', String(port), ...theme], { stdio: ['ignore', 'pipe', 'pipe'] });
+    // The server's file watchers poll instead of using inotify: an export edits nothing, and on a busy desktop the
+    // user's inotify instances can run out (EMFILE), which would stop the server before it starts.
+    const server = spawn(SLIDEV_BIN, [deckPath, '--port', String(port), ...theme], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, CHOKIDAR_USEPOLLING: '1', CHOKIDAR_INTERVAL: '2000' },
+    });
     let serverOutput = '';
     server.stdout.on('data', (chunk) => (serverOutput += chunk));
     server.stderr.on('data', (chunk) => (serverOutput += chunk));
@@ -112,9 +160,9 @@ export const slides2pdf: Command = {
     process.on('SIGINT', onInterrupt);
 
     try {
-      // Step 5: wait (up to 30 seconds) for the server to show the first
+      // Step 5: wait (up to 60 seconds: a busy machine can be slow) for the server to show the first
       // slide. If the server stopped instead, show why.
-      if (!(await waitForServer(`http://localhost:${port}/1`, 30, () => serverRunning))) {
+      if (!(await waitForServer(`http://localhost:${port}/1`, 60, () => serverRunning))) {
         throw new LumpError(
           serverRunning
             ? 'Dev server did not come up in time.'
@@ -127,6 +175,11 @@ export const slides2pdf: Command = {
       const browser = await chromium.launch({ executablePath: chromePath });
       try {
         const page = await browser.newPage();
+        // Why a slide failed to load is only reported in the browser's console (and the server's output)
+        const slideErrors: string[] = [];
+        page.on('console', (m) => {
+          if (m.type() === 'error' && /slide failed to load|error/i.test(m.text())) slideErrors.push(m.text());
+        });
         console.log(`Exporting ${slideCount} slides ...`);
         await page.goto(`http://localhost:${port}/export?print`, { waitUntil: 'networkidle' });
         // On a deck's first run, the dev server may find new dependencies and reload the page, so wait for the
@@ -146,6 +199,19 @@ export const slides2pdf: Command = {
           )
           .catch(() => console.log('Some animations or videos were not ready after 60 seconds; printing anyway.'));
         await page.waitForTimeout(300); // (to draw what they showed last)
+
+        // Step 6b: refuse to print a deck with broken slides. A slide that does not compile, or that imports
+        // something the browser can't load, is printed as slidev's "An error occurred on this slide" (or, if it stops
+        // the whole deck, as "Loading slide..." on every page), and nothing else would report it.
+        const broken = await findBrokenSlides(page);
+        if (broken.length) {
+          const reasons = [...new Set([...slideErrors, ...serverErrors(serverOutput)])].slice(0, 6);
+          throw new LumpError(
+            `${broken.length} of ${slideCount} slides did not render (${describeSlides(broken)}), so no PDF was written.` +
+              (reasons.length ? `\nThe errors were:\n  ${reasons.join('\n  ')}` : '') +
+              `\nTo see a slide's error, run: lump start ${path.basename(deckPath)}`
+          );
+        }
 
         // Step 7: print it, one page per slide. Slidev lays each slide out on
         // a fixed-size canvas (980 px wide for 16:9, or as set by

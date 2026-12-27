@@ -34,6 +34,7 @@ Every command takes one argument: the path to a Markdown file (e.g. `lump slides
 Every command that writes something requires `-o` (or `--output`), which says where: a PDF file, or for `slides2website` a folder.
 A relative path is from the folder you run `lump` from, and missing folders on the way are created.
 lump refuses to write over the Markdown file itself, and `slides2website` only builds into a folder that is new, empty, or a website built before (the build replaces what is in it).
+`slides2pdf` writes no PDF if any slide fails to render (slidev would print "An error occurred on this slide" or "Loading slide..." in its place): it names the slides and shows the errors, and `lump start` shows them in the browser.
 
 The website is relocatable: its paths are all relative, and its slides are addressed after a `#` (`.../talk/#/3`), so no server settings are needed.
 Serve the folder itself (its `index.html` is the site), or copy it anywhere, under any name and at any depth, in a folder that a web server serves (link to it with a trailing slash, `.../talk/`: that is safest, since not every server redirects `.../talk` to `.../talk/`).
